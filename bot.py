@@ -355,6 +355,7 @@ def send_to_fluxer(patch):
 # MAIN
 # ---------------------------------------------------------
 
+
 def main():
     if not WEBHOOK_URL:
         raise RuntimeError(
@@ -371,19 +372,6 @@ def main():
         print("No patch notes found.")
         return
 
-    # First run: establish a baseline without announcing old articles.
-    if not seen:
-        state["seen"] = [
-            patch["url"]
-            for patch in patches
-        ]
-
-        save_state(state)
-
-        print("Initial scan completed.")
-        print("Existing patch notes have been marked as seen.")
-        return
-
     new_patches = [
         patch
         for patch in patches
@@ -394,7 +382,7 @@ def main():
         print("No new updates.")
         return
 
-    # Announce older articles before newer ones.
+    # Announce older updates before newer ones.
     new_patches.reverse()
 
     print(f"Found {len(new_patches)} new update(s).")
@@ -402,13 +390,13 @@ def main():
     for patch in new_patches:
         send_to_fluxer(patch)
 
-        # Only mark an article as seen after successful delivery.
         seen.add(patch["url"])
 
         state["seen"] = sorted(seen)
         save_state(state)
 
     print("All announcements completed.")
+
 
 
 # ---------------------------------------------------------
