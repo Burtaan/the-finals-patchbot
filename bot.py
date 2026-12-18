@@ -319,7 +319,7 @@ def send_to_fluxer(patch):
                 "description": recap,
                 "color": EMBED_COLOR,
                 "footer": {
-                    "text": "THE FINALS PATCHBOT | OFFICIAL PATCH NOTES"
+                    "text": "Embark | Oscar"
                 }
             }
         ],
