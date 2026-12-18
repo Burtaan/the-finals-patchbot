@@ -19,17 +19,15 @@ PATCH_NOTES_URL = (
 )
 
 STATE_FILE = Path("state.json")
-
 WEBHOOK_URL = os.environ.get("FLUXER_WEBHOOK_URL")
 
 BOT_NAME = "THE FINALS Patchbot"
-
 EMBED_COLOR = 0xD6A84F
 
 MAX_EMBED_DESCRIPTION = 4000
 
 HEADERS = {
-    "User-Agent": "THE-FINALS-Patchbot/1.0"
+    "User-Agent": "Mozilla/5.0 (compatible; THE-FINALS-Patchbot/1.0)"
 }
 
 SESSION = requests.Session()
@@ -49,22 +47,24 @@ def load_state():
             state = json.load(file)
 
         if not isinstance(state, dict):
-            return {"seen": []}
+            raise ValueError("state.json must contain a JSON object.")
 
         if not isinstance(state.get("seen"), list):
-            return {"seen": []}
+            raise ValueError("state.json must contain a 'seen' list.")
 
         return state
 
-    except (json.JSONDecodeError, OSError) as error:
-        raise RuntimeError(
-            f"Could not read {STATE_FILE}: {error}"
-        )
+    except (json.JSONDecodeError, OSError, ValueError) as error:
+        raise RuntimeError(f"Failed to load state.json: {error}")
 
 
 def save_state(state):
-    with STATE_FILE.open("w", encoding="utf-8") as file:
-        json.dump(state, file, indent=2, ensure_ascii=False)
+    try:
+        with STATE_FILE.open("w", encoding="utf-8") as file:
+            json.dump(state, file, indent=2, ensure_ascii=False)
+
+    except OSError as error:
+        raise RuntimeError(f"Failed to save state.json: {error}")
 
 
 # ---------------------------------------------------------
@@ -74,12 +74,17 @@ def save_state(state):
 def get_patch_notes():
     print("Checking official patch notes...")
 
-    response = SESSION.get(
-        PATCH_NOTES_URL,
-        timeout=30
-    )
+    try:
+        response = SESSION.get(
+            PATCH_NOTES_URL,
+            timeout=30
+        )
+        response.raise_for_status()
 
-    response.raise_for_status()
+    except requests.RequestException as error:
+        raise RuntimeError(
+            f"Could not access the official patch notes page: {error}"
+        )
 
     soup = BeautifulSoup(response.text, "html.parser")
 
@@ -96,10 +101,7 @@ def get_patch_notes():
         ):
             continue
 
-        url = urljoin(
-            PATCH_NOTES_URL,
-            link["href"]
-        )
+        url = urljoin(PATCH_NOTES_URL, link["href"])
 
         if "/patchnotes/" not in url:
             continue
@@ -123,20 +125,22 @@ def get_patch_notes():
 # ARTICLE EXTRACTION
 # ---------------------------------------------------------
 
-def get_article_soup(url):
+def get_article_text(url):
     print(f"Reading article: {url}")
 
-    response = SESSION.get(
-        url,
-        timeout=30
-    )
+    try:
+        response = SESSION.get(
+            url,
+            timeout=30
+        )
+        response.raise_for_status()
 
-    response.raise_for_status()
+    except requests.RequestException as error:
+        raise RuntimeError(
+            f"Could not download article {url}: {error}"
+        )
 
-    soup = BeautifulSoup(
-        response.text,
-        "html.parser"
-    )
+    soup = BeautifulSoup(response.text, "html.parser")
 
     article = (
         soup.find("article")
@@ -159,10 +163,6 @@ def get_article_soup(url):
     ]):
         element.decompose()
 
-    return article
-
-
-def get_article_text(article):
     lines = []
 
     for element in article.find_all([
@@ -173,33 +173,31 @@ def get_article_text(article):
         "p",
         "li"
     ]):
-        text = element.get_text(" ", strip=True)
+        text = re.sub(
+            r"\s+",
+            " ",
+            element.get_text(" ", strip=True)
+        ).strip()
 
-        if not text:
-            continue
-
-        if text not in lines:
+        if text and text not in lines:
             lines.append(text)
+
+    if not lines:
+        raise RuntimeError(
+            f"No readable text found in article: {url}"
+        )
 
     return lines
 
 
 # ---------------------------------------------------------
-# PATCH RECAP
+# RECAP GENERATION
 # ---------------------------------------------------------
 
-def clean_text(text):
-    text = re.sub(r"\s+", " ", text)
-    return text.strip()
-
-
 def is_heading(text):
-    text = clean_text(text)
+    text = text.strip().rstrip(":")
 
-    if len(text) > 65:
-        return False
-
-    known_headings = [
+    known_headings = {
         "weapon balancing",
         "weapon balance",
         "gadgets",
@@ -217,70 +215,35 @@ def is_heading(text):
         "performance",
         "balance changes",
         "known issues",
-        "developer commentary"
-    ]
+        "developer commentary",
+        "world tour",
+        "contracts",
+        "events",
+        "cosmetics",
+        "quality of life"
+    }
 
-    return text.lower().rstrip(":") in known_headings
+    return text.lower() in known_headings
 
 
 def build_recap(lines):
-    """
-    Builds a readable recap from the article's actual headings
-    and paragraphs. It does not invent changes or numerical values.
-    """
-
-    sections = []
-    current_section = "PATCH HIGHLIGHTS"
-
-    for line in lines:
-        line = clean_text(line)
-
-        if not line:
-            continue
-
-        if is_heading(line):
-            current_section = line.upper().rstrip(":")
-            continue
-
-        # Skip very short fragments that are unlikely to be useful.
-        if len(line) < 8:
-            continue
-
-        # Skip author/date metadata and common page labels.
-        if re.match(
-            r"^(by\s|published\s|updated\s|patch notes$)",
-            line,
-            re.IGNORECASE
-        ):
-            continue
-
-        if current_section not in sections:
-            sections.append(current_section)
-
-        section = next(
-            (
-                item for item in recap_sections
-                if item["title"] == current_section
-            ),
-            None
-        ) if False else None
-
-        # Store content under its original article heading.
-        if not sections:
-            sections.append(current_section)
-
-        if not hasattr(build_recap, "unused"):
-            pass
-
-    # Rebuild section data in document order.
     grouped = []
+
     current_title = "PATCH HIGHLIGHTS"
     current_items = []
 
+    ignored_pattern = re.compile(
+        r"^(by\s|published\s|updated\s|patch notes$)",
+        re.IGNORECASE
+    )
+
     for line in lines:
-        line = clean_text(line)
+        line = line.strip()
 
         if not line or len(line) < 8:
+            continue
+
+        if ignored_pattern.match(line):
             continue
 
         if is_heading(line):
@@ -294,13 +257,6 @@ def build_recap(lines):
             current_items = []
             continue
 
-        if re.match(
-            r"^(by\s|published\s|updated\s|patch notes$)",
-            line,
-            re.IGNORECASE
-        ):
-            continue
-
         current_items.append(line)
 
     if current_items:
@@ -309,7 +265,6 @@ def build_recap(lines):
             "items": current_items
         })
 
-    # Keep the recap concise while preserving the article wording.
     result = []
 
     for section in grouped:
@@ -318,9 +273,7 @@ def build_recap(lines):
         if not items:
             continue
 
-        result.append(
-            f"**{section['title']}**"
-        )
+        result.append(f"**{section['title']}**")
 
         for item in items[:8]:
             if len(item) > 450:
@@ -332,7 +285,7 @@ def build_recap(lines):
 
     if len(recap) > MAX_EMBED_DESCRIPTION:
         recap = (
-            recap[:MAX_EMBED_DESCRIPTION - 45]
+            recap[:MAX_EMBED_DESCRIPTION - 60]
             + "\n\nRead the full patch notes for the remaining details."
         )
 
@@ -349,19 +302,12 @@ def send_to_fluxer(patch):
             "FLUXER_WEBHOOK_URL secret is missing."
         )
 
-    article = get_article_soup(patch["url"])
-    lines = get_article_text(article)
-
-    if not lines:
-        raise RuntimeError(
-            f"No readable article text found: {patch['url']}"
-        )
-
+    lines = get_article_text(patch["url"])
     recap = build_recap(lines)
 
     if not recap:
         raise RuntimeError(
-            f"Could not build a recap for: {patch['url']}"
+            f"Could not generate recap for {patch['title']}."
         )
 
     payload = {
@@ -382,21 +328,27 @@ def send_to_fluxer(patch):
         }
     }
 
-    response = SESSION.post(
-        WEBHOOK_URL,
-        json=payload,
-        timeout=30
-    )
+    print(f"Sending {patch['title']} to Fluxer...")
 
-    if not response.ok:
-        raise RuntimeError(
-            "Fluxer webhook failed: "
-            f"{response.status_code} {response.text}"
+    try:
+        response = SESSION.post(
+            WEBHOOK_URL,
+            json=payload,
+            timeout=30
         )
 
-    print(
-        f"Successfully announced: {patch['title']}"
-    )
+        if not response.ok:
+            raise RuntimeError(
+                f"Fluxer returned HTTP {response.status_code}: "
+                f"{response.text[:1000]}"
+            )
+
+    except requests.RequestException as error:
+        raise RuntimeError(
+            f"Could not send webhook to Fluxer: {error}"
+        )
+
+    print(f"Successfully announced: {patch['title']}")
 
 
 # ---------------------------------------------------------
@@ -405,11 +357,13 @@ def send_to_fluxer(patch):
 
 def main():
     if not WEBHOOK_URL:
-        print("ERROR: FLUXER_WEBHOOK_URL is missing.")
-        sys.exit(1)
+        raise RuntimeError(
+            "FLUXER_WEBHOOK_URL is missing. "
+            "Check your GitHub Actions repository secret."
+        )
 
     state = load_state()
-    seen = set(state.get("seen", []))
+    seen = set(state["seen"])
 
     patches = get_patch_notes()
 
@@ -417,7 +371,7 @@ def main():
         print("No patch notes found.")
         return
 
-    # First run: establish a baseline without posting old articles.
+    # First run: establish a baseline without announcing old articles.
     if not seen:
         state["seen"] = [
             patch["url"]
@@ -440,17 +394,15 @@ def main():
         print("No new updates.")
         return
 
-    # Announce older new articles before newer ones.
+    # Announce older articles before newer ones.
     new_patches.reverse()
 
-    print(
-        f"Found {len(new_patches)} new patch note article(s)."
-    )
+    print(f"Found {len(new_patches)} new update(s).")
 
     for patch in new_patches:
-        # Only mark an article as seen after successful delivery.
         send_to_fluxer(patch)
 
+        # Only mark an article as seen after successful delivery.
         seen.add(patch["url"])
 
         state["seen"] = sorted(seen)
@@ -459,9 +411,14 @@ def main():
     print("All announcements completed.")
 
 
+# ---------------------------------------------------------
+# ENTRY POINT
+# ---------------------------------------------------------
+
 if __name__ == "__main__":
     try:
         main()
+
     except Exception as error:
-        print(f"ERROR: {error}")
-        sys.exit(1)
+        print(f"\nERROR: {error}")
+        raise
