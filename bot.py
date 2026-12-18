@@ -21,7 +21,7 @@ PATCH_NOTES_URL = (
 STATE_FILE = Path("state.json")
 WEBHOOK_URL = os.environ.get("FLUXER_WEBHOOK_URL")
 
-BOT_NAME = "THE FINALS Patchbot"
+BOT_NAME = "Embark | Oscar"
 EMBED_COLOR = 0xD6A84F
 
 MAX_EMBED_DESCRIPTION = 4000
