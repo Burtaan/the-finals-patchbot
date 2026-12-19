@@ -1,13 +1,12 @@
-
 import json
 import os
 import re
-import sys
+import time
 from pathlib import Path
 from urllib.parse import urljoin
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString, Tag
 
 
 # ---------------------------------------------------------
@@ -24,10 +23,23 @@ WEBHOOK_URL = os.environ.get("FLUXER_WEBHOOK_URL")
 BOT_NAME = "Embark | Oscar"
 EMBED_COLOR = 0xD6A84F
 
-MAX_EMBED_DESCRIPTION = 4000
+MAX_DESCRIPTION = 3800
+MAX_LINE = 1000
+MAX_MESSAGE_CHARS = 5500
+MAX_EMBEDS_PER_MESSAGE = 10
+
+SECTION_EMOJI = {
+    "STORE": "🛒",
+    "GIVEAWAY": "🎁",
+    "GAME UPDATE": "🛠️",
+    "KNOWN ISSUES": "⚠️",
+    "WORLD TOUR": "🏆",
+    "EVENT": "🎉",
+}
+DEFAULT_EMOJI = "📌"
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; THE-FINALS-Patchbot/1.0)"
+    "User-Agent": "Mozilla/5.0 (compatible; THE-FINALS-Patchbot/2.0)"
 }
 
 SESSION = requests.Session()
@@ -75,10 +87,7 @@ def get_patch_notes():
     print("Checking official patch notes...")
 
     try:
-        response = SESSION.get(
-            PATCH_NOTES_URL,
-            timeout=30
-        )
+        response = SESSION.get(PATCH_NOTES_URL, timeout=30)
         response.raise_for_status()
 
     except requests.RequestException as error:
@@ -122,17 +131,259 @@ def get_patch_notes():
 
 
 # ---------------------------------------------------------
-# ARTICLE EXTRACTION
+# ARTICLE PARSING
 # ---------------------------------------------------------
 
-def get_article_text(url):
+JUNK_SELECTORS = [
+    "script",
+    "style",
+    "nav",
+    "footer",
+    "form",
+    ".blog-item-meta",
+    ".blog-meta-section",
+    ".blog-item-tags",
+    ".blog-item-author-profile",
+    ".blog-item-pagination",
+    ".blog-item-comments",
+    ".blog-item-share",
+    ".blog-item-title",
+]
+
+DATE_LINE = re.compile(r"^\d{4}[./-]\d{2}[./-]\d{2}$")
+SKIP_LINE = re.compile(r"^(written by\b|patchnotes$)", re.IGNORECASE)
+SECTION_HEADER = re.compile(r"^[A-Z0-9][A-Z0-9 &'’:/\-]*\s\|\s.+$")
+
+
+def inline(node):
+    """Convert an HTML node to Discord-style markdown text."""
+    parts = []
+
+    for child in node.children:
+        if isinstance(child, NavigableString):
+            parts.append(str(child))
+            continue
+
+        if not isinstance(child, Tag):
+            continue
+
+        if child.name in ("ul", "ol"):
+            continue
+
+        if child.name == "br":
+            parts.append("\n")
+            continue
+
+        inner = inline(child)
+
+        if child.name in ("strong", "b", "em", "i"):
+            marker = "**" if child.name in ("strong", "b") else "*"
+            stripped = inner.strip()
+
+            if not stripped:
+                parts.append(inner)
+                continue
+
+            lead = inner[:len(inner) - len(inner.lstrip())]
+            trail = inner[len(inner.rstrip()):]
+            parts.append(f"{lead}{marker}{stripped}{marker}{trail}")
+            continue
+
+        if child.name == "a":
+            href = child.get("href", "")
+            stripped = inner.strip()
+
+            if stripped and href.startswith("http"):
+                parts.append(f"[{stripped}]({href})")
+            else:
+                parts.append(inner)
+            continue
+
+        parts.append(inner)
+
+    return "".join(parts)
+
+
+def clean(text):
+    text = text.replace("\xa0", " ")
+    text = re.sub(r"[ \t]*\n[ \t]*", " ", text)
+    text = re.sub(r" {2,}", " ", text)
+    text = text.replace("****", "")
+    return text.strip()
+
+
+def plain(text):
+    return re.sub(r"[*_`]", "", text).strip()
+
+
+def limit(text, size=MAX_LINE):
+    if len(text) <= size:
+        return text
+
+    return text[:size - 3].rstrip() + "..."
+
+
+def image_url(img):
+    src = img.get("data-src") or img.get("src") or ""
+
+    if not src.startswith("http"):
+        return None
+
+    if "squarespace" not in src:
+        return None
+
+    return src.split("?")[0] + "?format=1500w"
+
+
+def new_section(title=None):
+    return {"title": title, "items": [], "image": None}
+
+
+def parse_article(html):
+    soup = BeautifulSoup(html, "html.parser")
+
+    timestamp = None
+    time_tag = soup.find("time", attrs={"datetime": True})
+
+    if time_tag:
+        value = time_tag["datetime"].strip()
+
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", value):
+            timestamp = f"{value}T00:00:00+00:00"
+
+    for selector in JUNK_SELECTORS:
+        for element in soup.select(selector):
+            element.decompose()
+
+    container = (
+        soup.find("article")
+        or soup.select_one(".blog-item-inner-wrapper")
+        or soup.select_one("main")
+        or soup.body
+    )
+
+    if container is None:
+        raise RuntimeError("Could not find article content.")
+
+    sections = [new_section()]
+    main_image = None
+    pending_break = False
+
+    def start_section(title=None):
+        current = sections[-1]
+
+        if current["title"] is None and not current["items"]:
+            current["title"] = title
+            return
+
+        sections.append(new_section(title))
+
+    for element in container.find_all(
+        ["h1", "h2", "h3", "h4", "h5", "p", "li", "hr", "img"]
+    ):
+        name = element.name
+
+        if name == "hr":
+            pending_break = True
+            continue
+
+        if name == "img":
+            url = image_url(element)
+
+            if not url:
+                continue
+
+            has_text = any(section["items"] for section in sections)
+
+            if main_image is None and not has_text and len(sections) == 1:
+                main_image = url
+            elif pending_break:
+                start_section()
+                pending_break = False
+                sections[-1]["image"] = url
+            elif sections[-1]["image"] is None:
+                sections[-1]["image"] = url
+
+            continue
+
+        if name == "h1":
+            continue
+
+        if name == "p" and element.find_parent("li"):
+            continue
+
+        raw = clean(inline(element))
+        text = plain(raw)
+
+        if not text or len(text) < 2:
+            continue
+
+        if DATE_LINE.match(text) or SKIP_LINE.match(text):
+            continue
+
+        if pending_break:
+            start_section()
+            pending_break = False
+
+        if name in ("h2", "h3", "h4", "h5"):
+            sections[-1]["items"].append(("sub", f"**▸ {text}**"))
+            continue
+
+        if name == "li":
+            depth = len(element.find_parents("li"))
+            bullet = "◦" if depth else "•"
+            indent = "  " * depth
+            sections[-1]["items"].append(
+                ("li", f"{indent}{bullet} {limit(raw)}")
+            )
+            continue
+
+        if SECTION_HEADER.match(text):
+            start_section(text)
+            continue
+
+        if re.match(r"^dev note\s*:?", text, re.IGNORECASE):
+            body = re.sub(
+                r"^dev note\s*:?\s*", "", text, flags=re.IGNORECASE
+            )
+            sections[-1]["items"].append(
+                ("dev", f"> 💬 **Dev Note:** {limit(body)}")
+            )
+            continue
+
+        is_bold = raw.startswith("**") and raw.endswith("**")
+
+        if is_bold and len(text) <= 80:
+            sections[-1]["items"].append(("sub", f"**{text}**"))
+            continue
+
+        sections[-1]["items"].append(("p", limit(raw)))
+
+    sections = [
+        section for section in sections
+        if section["title"] or section["items"] or section["image"]
+    ]
+
+    if not sections and not main_image:
+        raise RuntimeError("No readable content found in article.")
+
+    og = soup.find("meta", attrs={"property": "og:image"})
+
+    if main_image is None and og and og.get("content"):
+        main_image = og["content"]
+
+    return {
+        "sections": sections,
+        "image": main_image,
+        "timestamp": timestamp,
+    }
+
+
+def get_article(url):
     print(f"Reading article: {url}")
 
     try:
-        response = SESSION.get(
-            url,
-            timeout=30
-        )
+        response = SESSION.get(url, timeout=30)
         response.raise_for_status()
 
     except requests.RequestException as error:
@@ -140,202 +391,193 @@ def get_article_text(url):
             f"Could not download article {url}: {error}"
         )
 
-    soup = BeautifulSoup(response.text, "html.parser")
-
-    article = (
-        soup.find("article")
-        or soup.select_one(".blog-item-inner-wrapper")
-        or soup.select_one("main")
-        or soup.body
-    )
-
-    if article is None:
-        raise RuntimeError(
-            f"Could not find article content at {url}"
-        )
-
-    for element in article.find_all([
-        "script",
-        "style",
-        "nav",
-        "footer",
-        "form"
-    ]):
-        element.decompose()
-
-    lines = []
-
-    for element in article.find_all([
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "p",
-        "li"
-    ]):
-        text = re.sub(
-            r"\s+",
-            " ",
-            element.get_text(" ", strip=True)
-        ).strip()
-
-        if text and text not in lines:
-            lines.append(text)
-
-    if not lines:
-        raise RuntimeError(
-            f"No readable text found in article: {url}"
-        )
-
-    return lines
+    return parse_article(response.text)
 
 
 # ---------------------------------------------------------
-# RECAP GENERATION
+# EMBED BUILDING
 # ---------------------------------------------------------
 
-def is_heading(text):
-    text = text.strip().rstrip(":")
+def join_items(items):
+    out = ""
+    previous = None
 
-    known_headings = {
-        "weapon balancing",
-        "weapon balance",
-        "gadgets",
-        "specializations",
-        "gameplay",
-        "bug fixes",
-        "bug fixes & improvements",
-        "store",
-        "store & content",
-        "maps",
-        "modes",
-        "general",
-        "ui",
-        "audio",
-        "performance",
-        "balance changes",
-        "known issues",
-        "developer commentary",
-        "world tour",
-        "contracts",
-        "events",
-        "cosmetics",
-        "quality of life"
+    for kind, text in items:
+        if previous is None:
+            out = text
+        elif kind == "li" and previous in ("li", "sub"):
+            out += "\n" + text
+        else:
+            out += "\n\n" + text
+
+        previous = kind
+
+    return out
+
+
+def chunk_text(text, size=MAX_DESCRIPTION):
+    if len(text) <= size:
+        return [text]
+
+    chunks = []
+    current = ""
+
+    for line in text.split("\n"):
+        if current and len(current) + len(line) + 1 > size:
+            chunks.append(current.rstrip())
+            current = ""
+
+        current += line + "\n"
+
+    if current.strip():
+        chunks.append(current.rstrip())
+
+    return chunks
+
+
+def section_title(title):
+    head = title.split("|")[0].strip().upper()
+    emoji = DEFAULT_EMOJI
+
+    for key, value in SECTION_EMOJI.items():
+        if head.startswith(key):
+            emoji = value
+            break
+
+    return limit(f"{emoji} {title}", 250)
+
+
+def build_embeds(patch, article):
+    sections = article["sections"]
+    embeds = []
+
+    intro_text = ""
+
+    if sections and sections[0]["title"] is None:
+        intro = sections.pop(0)
+        intro_text = join_items(intro["items"])
+
+        if intro["image"] and not article["image"]:
+            article["image"] = intro["image"]
+
+    intro_chunks = chunk_text(intro_text) if intro_text else [""]
+
+    main = {
+        "title": limit(patch["title"], 250),
+        "url": patch["url"],
+        "color": EMBED_COLOR,
+        "author": {"name": "THE FINALS · Patch Notes"},
     }
 
-    return text.lower() in known_headings
+    if intro_chunks[0]:
+        main["description"] = intro_chunks[0]
 
+    if article["image"]:
+        main["image"] = {"url": article["image"]}
 
-def build_recap(lines):
-    grouped = []
+    if article["timestamp"]:
+        main["timestamp"] = article["timestamp"]
 
-    current_title = "PATCH HIGHLIGHTS"
-    current_items = []
+    embeds.append(main)
 
-    ignored_pattern = re.compile(
-        r"^(by\s|published\s|updated\s|patch notes$)",
-        re.IGNORECASE
-    )
-
-    for line in lines:
-        line = line.strip()
-
-        if not line or len(line) < 8:
-            continue
-
-        if ignored_pattern.match(line):
-            continue
-
-        if is_heading(line):
-            if current_items:
-                grouped.append({
-                    "title": current_title,
-                    "items": current_items
-                })
-
-            current_title = line.upper().rstrip(":")
-            current_items = []
-            continue
-
-        current_items.append(line)
-
-    if current_items:
-        grouped.append({
-            "title": current_title,
-            "items": current_items
+    for chunk in intro_chunks[1:]:
+        embeds.append({
+            "title": "Continued",
+            "description": chunk,
+            "color": EMBED_COLOR,
         })
 
-    result = []
-
-    for section in grouped:
-        items = section["items"]
-
-        if not items:
-            continue
-
-        result.append(f"**{section['title']}**")
-
-        for item in items[:8]:
-            if len(item) > 450:
-                item = item[:447] + "..."
-
-            result.append(f"• {item}")
-
-    recap = "\n".join(result)
-
-    if len(recap) > MAX_EMBED_DESCRIPTION:
-        recap = (
-            recap[:MAX_EMBED_DESCRIPTION - 60]
-            + "\n\nRead the full patch notes for the remaining details."
+    for section in sections:
+        title = (
+            section_title(section["title"])
+            if section["title"] else "Continued"
         )
+        chunks = chunk_text(join_items(section["items"])) \
+            if section["items"] else [""]
 
-    return recap
+        for index, chunk in enumerate(chunks):
+            embed = {
+                "title": title if index == 0 else f"{title} (cont.)",
+                "color": EMBED_COLOR,
+            }
+
+            if chunk:
+                embed["description"] = chunk
+
+            if index == 0 and section["image"]:
+                embed["image"] = {"url": section["image"]}
+
+            embeds.append(embed)
+
+    embeds[-1]["footer"] = {"text": "Embark | Oscar"}
+
+    return embeds
+
+
+def embed_size(embed):
+    size = len(embed.get("title", "")) + len(embed.get("description", ""))
+    size += len(embed.get("footer", {}).get("text", ""))
+    size += len(embed.get("author", {}).get("name", ""))
+    return size
+
+
+def pack_messages(embeds):
+    messages = []
+    current = []
+    size = 0
+
+    for embed in embeds:
+        embed_chars = embed_size(embed)
+
+        if current and (
+            len(current) >= MAX_EMBEDS_PER_MESSAGE
+            or size + embed_chars > MAX_MESSAGE_CHARS
+        ):
+            messages.append(current)
+            current = []
+            size = 0
+
+        current.append(embed)
+        size += embed_chars
+
+    if current:
+        messages.append(current)
+
+    return messages
 
 
 # ---------------------------------------------------------
 # FLUXER WEBHOOK
 # ---------------------------------------------------------
 
-def send_to_fluxer(patch):
-    if not WEBHOOK_URL:
-        raise RuntimeError(
-            "FLUXER_WEBHOOK_URL secret is missing."
-        )
-
-    lines = get_article_text(patch["url"])
-    recap = build_recap(lines)
-
-    if not recap:
-        raise RuntimeError(
-            f"Could not generate recap for {patch['title']}."
-        )
-
+def post_message(embeds):
     payload = {
         "username": BOT_NAME,
-        "embeds": [
-            {
-                "title": patch["title"],
-                "url": patch["url"],
-                "description": recap,
-                "color": EMBED_COLOR,
-                "footer": {
-                    "text": "Embark | Oscar"
-                }
-            }
-        ],
-        "allowed_mentions": {
-            "parse": []
-        }
+        "embeds": embeds,
+        "allowed_mentions": {"parse": []},
     }
 
-    print(f"Sending {patch['title']} to Fluxer...")
+    for attempt in range(2):
+        try:
+            response = SESSION.post(
+                WEBHOOK_URL,
+                json=payload,
+                timeout=30
+            )
 
-    try:
-        response = SESSION.post(
-            WEBHOOK_URL,
-            json=payload,
-            timeout=30
-        )
+        except requests.RequestException as error:
+            raise RuntimeError(
+                f"Could not send webhook to Fluxer: {error}"
+            )
+
+        if response.status_code == 429 and attempt == 0:
+            try:
+                wait = float(response.json().get("retry_after", 2))
+            except (ValueError, TypeError):
+                wait = 2
+
+            time.sleep(wait + 0.5)
+            continue
 
         if not response.ok:
             raise RuntimeError(
@@ -343,10 +585,27 @@ def send_to_fluxer(patch):
                 f"{response.text[:1000]}"
             )
 
-    except requests.RequestException as error:
-        raise RuntimeError(
-            f"Could not send webhook to Fluxer: {error}"
-        )
+        return
+
+
+def send_to_fluxer(patch):
+    if not WEBHOOK_URL:
+        raise RuntimeError("FLUXER_WEBHOOK_URL secret is missing.")
+
+    article = get_article(patch["url"])
+    embeds = build_embeds(patch, article)
+    messages = pack_messages(embeds)
+
+    print(
+        f"Sending {patch['title']} to Fluxer "
+        f"({len(embeds)} embeds in {len(messages)} message(s))..."
+    )
+
+    for index, message in enumerate(messages):
+        post_message(message)
+
+        if index < len(messages) - 1:
+            time.sleep(1)
 
     print(f"Successfully announced: {patch['title']}")
 
@@ -354,7 +613,6 @@ def send_to_fluxer(patch):
 # ---------------------------------------------------------
 # MAIN
 # ---------------------------------------------------------
-
 
 def main():
     if not WEBHOOK_URL:
@@ -373,9 +631,7 @@ def main():
         return
 
     new_patches = [
-        patch
-        for patch in patches
-        if patch["url"] not in seen
+        patch for patch in patches if patch["url"] not in seen
     ]
 
     if not new_patches:
@@ -396,7 +652,6 @@ def main():
         save_state(state)
 
     print("All announcements completed.")
-
 
 
 # ---------------------------------------------------------
