@@ -31,10 +31,16 @@ MAX_SECTIONS = 4
 PARAGRAPH_CHARS = 250
 PARAGRAPH_SENTENCES = 2
 
-MAX_BALANCE_LINES = 6
-MAX_CHANGES_PER_LINE = 3
-MAX_BALANCE_LINE_CHARS = 180
-MAX_CHANGE_CHARS = 90
+# Balance block: these categories list their item names, in this order.
+# Every other changed category is only named on the "Also" line.
+MAIN_CATEGORY_RANK = {
+    "weapons": 0,
+    "specializations": 1,
+    "specialization": 1,
+    "gadgets": 2,
+}
+MAX_NAMES_PER_LINE = 12
+MAX_NAME_CHARS = 40
 
 # Sections shown besides Balance Changes, in priority order.
 PRIORITY_HEADS = ("STORE", "GIVEAWAY", "EVENT", "LTM", "WORLD TOUR")
@@ -63,17 +69,6 @@ ACRONYMS = {
     "THEFINALSKEEP": "THE FINALS",
 }
 SMALL_WORDS = {"x", "of", "and", "the", "in", "on", "to", "a", "an", "for", "vs"}
-
-# Balance changes are listed in this order, weapons first.
-CATEGORY_ORDER = {
-    "weapons": 0,
-    "specializations": 1,
-    "gadgets": 2,
-    "builds": 3,
-    "game modes": 4,
-    "maps": 5,
-    "arena carriables": 6,
-}
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; THE-FINALS-Patchbot/2.0)"
@@ -623,112 +618,75 @@ def friendly_paragraph(section):
     return None
 
 
-CHANGE_PATTERN = re.compile(
-    r"^(increased|raised|decreased|reduced|lowered)\s+(.+?)\s+"
-    r"from\s+(.+?)\s+to\s+(.+)$",
-    re.IGNORECASE
-)
-
-
-def compact_change(text):
-    """Turn one balance bullet into a short line."""
-    text = unbold(strip_links(strip_bullet(text))).strip().rstrip(".")
-    text = re.sub(
-        r",\s+(giving|which|so that|meaning|making|allowing)\b.*$",
-        "",
-        text,
-        flags=re.IGNORECASE
-    )
-
-    match = CHANGE_PATTERN.match(text)
-
-    if match:
-        verb, what, old, new = match.groups()
-        arrow = "▲" if verb.lower() in ("increased", "raised") else "▼"
-        what = re.sub(r"^(the|its)\s+", "", what, flags=re.IGNORECASE)
-        return cut_words(f"{arrow} {what} {old} → {new}", MAX_CHANGE_CHARS)
-
-    sentence = SENTENCE_SPLIT.split(text, maxsplit=1)[0]
-    return cut_words(sentence, MAX_CHANGE_CHARS)
-
-
-def balance_lines(section):
-    groups = []
-    current = None
+def balance_categories(section):
+    """Return {category: [item names]} in the order of the patch notes."""
+    categories = {}
     category = None
 
     for kind, text in section["items"]:
-        if kind == "sub":
-            if text.startswith("**▸"):
-                category = plain(text).lstrip("▸").strip()
-                current = None
-            else:
-                current = {
-                    "category": category,
-                    "label": plain(text),
-                    "changes": [],
-                }
-                groups.append(current)
+        if kind != "sub":
+            continue
 
-        elif kind == "li":
-            if current is None:
-                current = {
-                    "category": category,
-                    "label": None,
-                    "changes": [],
-                }
-                groups.append(current)
+        if text.startswith("**▸"):
+            category = plain(text).lstrip("▸").strip()
 
-            current["changes"].append(compact_change(text))
+            if category and category not in categories:
+                categories[category] = []
 
-    groups = [group for group in groups if group["changes"]]
+            continue
 
-    groups.sort(
-        key=lambda group: CATEGORY_ORDER.get(
-            (group["category"] or "").lower(), 7
-        )
-    )
+        if category is None:
+            continue
 
-    lines = []
+        name = plain(text).strip().rstrip(":").strip()
 
-    for group in groups[:MAX_BALANCE_LINES]:
-        changes = group["changes"]
-        kept = changes[:MAX_CHANGES_PER_LINE]
+        if not name or len(name) > MAX_NAME_CHARS:
+            continue
 
-        while len(kept) > 1 and len("; ".join(kept)) > MAX_BALANCE_LINE_CHARS:
-            kept.pop()
+        if name not in categories[category]:
+            categories[category].append(name)
 
-        body = "; ".join(kept)
-        omitted = len(changes) - len(kept)
-
-        if omitted:
-            body += f" (+{omitted} more)"
-
-        label = group["label"] or group["category"]
-
-        if label:
-            lines.append(f"**{label}** — {body}")
-        else:
-            lines.append(f"• {body}")
-
-    extra = len(groups) - len(lines)
-
-    if extra > 0:
-        lines.append(f"…and {extra} more in the full notes")
-
-    return lines
+    return {key: value for key, value in categories.items() if key}
 
 
 def balance_block(section):
-    lines = balance_lines(section)
+    categories = balance_categories(section)
 
-    if not lines:
+    if not categories:
         paragraph = friendly_paragraph(section)
 
         if not paragraph:
             return None
 
-        lines = [paragraph]
+        return f"{BALANCE_EMOJI} **Balance Changes**\n{paragraph}"
+
+    main = []
+    also = []
+
+    for category, names in categories.items():
+        rank = MAIN_CATEGORY_RANK.get(category.lower())
+
+        if rank is not None and names:
+            main.append((rank, category, names))
+        else:
+            also.append(category)
+
+    main.sort(key=lambda entry: entry[0])
+
+    lines = []
+
+    for rank, category, names in main:
+        shown = names[:MAX_NAMES_PER_LINE]
+        body = ", ".join(shown)
+        extra = len(names) - len(shown)
+
+        if extra > 0:
+            body += f" (+{extra} more)"
+
+        lines.append(f"**{category}:** {body}")
+
+    if also:
+        lines.append(f"**Also:** {', '.join(also)}")
 
     return f"{BALANCE_EMOJI} **Balance Changes**\n" + "\n".join(lines)
 
