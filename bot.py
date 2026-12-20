@@ -1,7 +1,6 @@
 import json
 import os
 import re
-import string
 import time
 from pathlib import Path
 from urllib.parse import urljoin
@@ -27,15 +26,54 @@ EMBED_COLOR = 0xD6A84F
 MAX_DESCRIPTION = 3800
 MAX_LINE = 1000
 
+# Compact recap settings
+MAX_SECTIONS = 4
+PARAGRAPH_CHARS = 250
+PARAGRAPH_SENTENCES = 2
+
+MAX_BALANCE_LINES = 6
+MAX_CHANGES_PER_LINE = 3
+MAX_BALANCE_LINE_CHARS = 180
+MAX_CHANGE_CHARS = 90
+
+# Sections shown besides Balance Changes, in priority order.
+PRIORITY_HEADS = ("STORE", "GIVEAWAY", "EVENT", "LTM", "WORLD TOUR")
+
+# Icons only for titles we are sure about.
 SECTION_EMOJI = {
     "STORE": "🛒",
     "GIVEAWAY": "🎁",
-    "GAME UPDATE": "🛠️",
-    "KNOWN ISSUES": "⚠️",
-    "WORLD TOUR": "🏆",
     "EVENT": "🎉",
+    "WORLD TOUR": "🏆",
 }
-DEFAULT_EMOJI = "📌"
+BALANCE_EMOJI = "⚖️"
+
+# Words that keep a special capitalisation in titles.
+ACRONYMS = {
+    "LTM": "LTM",
+    "DLC": "DLC",
+    "QOL": "QoL",
+    "NVIDIA": "NVIDIA",
+    "TGM": "TGM",
+    "UI": "UI",
+    "HUD": "HUD",
+    "XP": "XP",
+    "FPS": "FPS",
+    "AI": "AI",
+    "THEFINALSKEEP": "THE FINALS",
+}
+SMALL_WORDS = {"x", "of", "and", "the", "in", "on", "to", "a", "an", "for", "vs"}
+
+# Balance changes are listed in this order, weapons first.
+CATEGORY_ORDER = {
+    "weapons": 0,
+    "specializations": 1,
+    "gadgets": 2,
+    "builds": 3,
+    "game modes": 4,
+    "maps": 5,
+    "arena carriables": 6,
+}
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; THE-FINALS-Patchbot/2.0)"
@@ -204,8 +242,31 @@ def inline(node):
 
 
 def clean(text):
+    """Join lines into one paragraph.
+
+    A bold heading line followed by a new line of text gets a full stop
+    between them, so they never run together as one sentence.
+    """
     text = text.replace("\xa0", " ")
-    text = re.sub(r"[ \t]*\n[ \t]*", " ", text)
+
+    parts = [part.strip() for part in text.split("\n")]
+    parts = [part for part in parts if part]
+
+    text = ""
+
+    for part in parts:
+        if text:
+            if (
+                text.endswith("**")
+                and text.rstrip("*")[-1:] not in ".!?:;,…)"
+                and part.lstrip("*_")[:1].isupper()
+            ):
+                text += ". "
+            else:
+                text += " "
+
+        text += part
+
     text = re.sub(r" {2,}", " ", text)
     text = text.replace("****", "")
     return text.strip()
@@ -213,6 +274,10 @@ def clean(text):
 
 def plain(text):
     return re.sub(r"[*_`]", "", text).strip()
+
+
+def unbold(text):
+    return re.sub(r"\*+", "", text)
 
 
 def limit(text, size=MAX_LINE):
@@ -394,18 +459,29 @@ def get_article(url):
 
 
 # ---------------------------------------------------------
-# RECAP BUILDING
+# TEXT HELPERS
 # ---------------------------------------------------------
 
-MAX_LINES_PER_SECTION = 6
-MAX_RECAP_LINE = 260
-FRIENDLY_PARAGRAPH_LIMIT = 420
-COLLAPSED_HEADS = ("GAME UPDATE", "KNOWN ISSUES")
+SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|(?<=[.!?]\*\*)\s+")
+LINK_PATTERN = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+
+
+def strip_links(text):
+    return LINK_PATTERN.sub(r"\1", text)
+
+
+def cut_words(text, size):
+    """Cut at a word boundary, never mid-word."""
+    if len(text) <= size:
+        return text
+
+    return text[:size - 1].rsplit(" ", 1)[0].rstrip(",;:") + "…"
 
 
 def first_sentence(text, size=220):
-    parts = re.split(r"(?<=[.!?])\s+", text.strip(), maxsplit=1)
-    return limit(parts[0], size)
+    text = strip_links(text).strip()
+    parts = SENTENCE_SPLIT.split(text, maxsplit=1)
+    return cut_words(parts[0], size)
 
 
 def strip_bullet(text):
@@ -423,57 +499,50 @@ def shorten(text):
     return text.strip().rstrip(".")
 
 
+def smart_title(text):
+    """Title case that keeps acronyms, numbers and THE FINALS uppercase."""
+    text = re.sub(
+        r"\bTHE FINALS\b", "THEFINALSKEEP", text, flags=re.IGNORECASE
+    )
+
+    def fix(match):
+        word = match.group(0)
+        upper = word.upper()
+
+        if upper in ACRONYMS:
+            return ACRONYMS[upper]
+
+        if any(char.isdigit() for char in word):
+            return upper
+
+        if word.lower() in SMALL_WORDS and match.start() > 0:
+            return word.lower()
+
+        return word.capitalize()
+
+    return re.sub(r"[A-Za-z0-9’']+", fix, text)
+
+
+def section_head(title):
+    return title.split("|")[0].strip().upper()
+
+
 def emoji_for(title):
-    head = title.split("|")[0].strip().upper()
+    head = section_head(title)
 
     for key, value in SECTION_EMOJI.items():
         if head.startswith(key):
             return value
 
-    return DEFAULT_EMOJI
+    return ""
 
 
 def pretty_subtitle(title):
     if "|" not in title:
-        return title.title()
+        return smart_title(title)
 
     head, tail = [part.strip() for part in title.split("|", 1)]
-    return f"{head.title()} · {tail.title()}"
-
-
-def trim_to_sentences(text, size=FRIENDLY_PARAGRAPH_LIMIT):
-    """Cut text at the last whole sentence that fits, never mid-word."""
-    text = text.strip()
-
-    if len(text) <= size:
-        return text
-
-    sentences = re.split(r"(?<=[.!?])\s+", text)
-    kept = []
-    total = 0
-
-    for sentence in sentences:
-        extra = len(sentence) + (1 if kept else 0)
-
-        if total + extra > size:
-            break
-
-        kept.append(sentence)
-        total += extra
-
-    if kept:
-        result = " ".join(kept)
-    else:
-        result = text[:size - 1].rsplit(" ", 1)[0].rstrip(",;:") + "…"
-
-    if result.count("**") % 2:
-        result += "**"
-
-    return result
-
-
-def section_head(title):
-    return title.split("|")[0].strip().upper()
+    return f"{smart_title(head)} · {smart_title(tail)}"
 
 
 def collapsed_name(title):
@@ -483,9 +552,67 @@ def collapsed_name(title):
         head, tail = title.strip(), ""
 
     if head.upper().startswith("GAME UPDATE") and tail:
-        return string.capwords(tail)
+        return smart_title(tail)
 
-    return string.capwords(head)
+    return smart_title(head)
+
+
+def is_balance(section):
+    title = section["title"]
+
+    if not title:
+        return False
+
+    return (
+        section_head(title).startswith("GAME UPDATE")
+        and "BALANCE" in title.upper()
+    )
+
+
+def priority_rank(title):
+    head = section_head(title)
+
+    for rank, key in enumerate(PRIORITY_HEADS):
+        if head.startswith(key):
+            return rank
+
+    return None
+
+
+# ---------------------------------------------------------
+# RECAP BUILDING
+# ---------------------------------------------------------
+
+def trim_to_sentences(
+    text,
+    size=PARAGRAPH_CHARS,
+    max_sentences=PARAGRAPH_SENTENCES
+):
+    """At most two whole sentences, within about 250 characters."""
+    text = strip_links(text).strip()
+    sentences = [part for part in SENTENCE_SPLIT.split(text) if part]
+
+    kept = []
+    total = 0
+
+    for sentence in sentences[:max_sentences]:
+        extra = len(sentence) + (1 if kept else 0)
+
+        if kept and total + extra > size:
+            break
+
+        kept.append(sentence)
+        total += extra
+
+    result = " ".join(kept)
+
+    if len(result) > size:
+        result = cut_words(result, size)
+
+    if result.count("**") % 2:
+        result += "**"
+
+    return result
 
 
 def friendly_paragraph(section):
@@ -494,6 +621,211 @@ def friendly_paragraph(section):
             return trim_to_sentences(text)
 
     return None
+
+
+CHANGE_PATTERN = re.compile(
+    r"^(increased|raised|decreased|reduced|lowered)\s+(.+?)\s+"
+    r"from\s+(.+?)\s+to\s+(.+)$",
+    re.IGNORECASE
+)
+
+
+def compact_change(text):
+    """Turn one balance bullet into a short line."""
+    text = unbold(strip_links(strip_bullet(text))).strip().rstrip(".")
+    text = re.sub(
+        r",\s+(giving|which|so that|meaning|making|allowing)\b.*$",
+        "",
+        text,
+        flags=re.IGNORECASE
+    )
+
+    match = CHANGE_PATTERN.match(text)
+
+    if match:
+        verb, what, old, new = match.groups()
+        arrow = "▲" if verb.lower() in ("increased", "raised") else "▼"
+        what = re.sub(r"^(the|its)\s+", "", what, flags=re.IGNORECASE)
+        return cut_words(f"{arrow} {what} {old} → {new}", MAX_CHANGE_CHARS)
+
+    sentence = SENTENCE_SPLIT.split(text, maxsplit=1)[0]
+    return cut_words(sentence, MAX_CHANGE_CHARS)
+
+
+def balance_lines(section):
+    groups = []
+    current = None
+    category = None
+
+    for kind, text in section["items"]:
+        if kind == "sub":
+            if text.startswith("**▸"):
+                category = plain(text).lstrip("▸").strip()
+                current = None
+            else:
+                current = {
+                    "category": category,
+                    "label": plain(text),
+                    "changes": [],
+                }
+                groups.append(current)
+
+        elif kind == "li":
+            if current is None:
+                current = {
+                    "category": category,
+                    "label": None,
+                    "changes": [],
+                }
+                groups.append(current)
+
+            current["changes"].append(compact_change(text))
+
+    groups = [group for group in groups if group["changes"]]
+
+    groups.sort(
+        key=lambda group: CATEGORY_ORDER.get(
+            (group["category"] or "").lower(), 7
+        )
+    )
+
+    lines = []
+
+    for group in groups[:MAX_BALANCE_LINES]:
+        changes = group["changes"]
+        kept = changes[:MAX_CHANGES_PER_LINE]
+
+        while len(kept) > 1 and len("; ".join(kept)) > MAX_BALANCE_LINE_CHARS:
+            kept.pop()
+
+        body = "; ".join(kept)
+        omitted = len(changes) - len(kept)
+
+        if omitted:
+            body += f" (+{omitted} more)"
+
+        label = group["label"] or group["category"]
+
+        if label:
+            lines.append(f"**{label}** — {body}")
+        else:
+            lines.append(f"• {body}")
+
+    extra = len(groups) - len(lines)
+
+    if extra > 0:
+        lines.append(f"…and {extra} more in the full notes")
+
+    return lines
+
+
+def balance_block(section):
+    lines = balance_lines(section)
+
+    if not lines:
+        paragraph = friendly_paragraph(section)
+
+        if not paragraph:
+            return None
+
+        lines = [paragraph]
+
+    return f"{BALANCE_EMOJI} **Balance Changes**\n" + "\n".join(lines)
+
+
+def select_sections(sections):
+    """Balance Changes always, plus the most player-facing sections."""
+    balance_index = None
+    candidates = []
+
+    for index, section in enumerate(sections):
+        title = section["title"]
+
+        if not title:
+            continue
+
+        if is_balance(section):
+            if balance_index is None:
+                balance_index = index
+            continue
+
+        rank = priority_rank(title)
+
+        if rank is None:
+            continue
+
+        if not friendly_paragraph(section):
+            continue
+
+        candidates.append((rank, index))
+
+    slots = MAX_SECTIONS - (1 if balance_index is not None else 0)
+    chosen = [index for rank, index in sorted(candidates)[:slots]]
+
+    if balance_index is not None:
+        chosen.append(balance_index)
+
+    return sorted(chosen)
+
+
+def build_compact_blocks(sections, article):
+    """Short recap. Returns (blocks, number of sections shown)."""
+    sections = list(sections)
+    blocks = []
+
+    if sections and sections[0]["title"] is None:
+        intro = sections.pop(0)
+        paragraphs = [
+            text for kind, text in intro["items"] if kind == "p"
+        ]
+
+        if paragraphs:
+            blocks.append(f"*{unbold(first_sentence(paragraphs[0]))}*")
+
+        if intro["image"] and not article["image"]:
+            article["image"] = intro["image"]
+
+    chosen = set(select_sections(sections))
+
+    if not chosen:
+        return blocks, 0
+
+    collapsed = []
+    shown = 0
+
+    for index, section in enumerate(sections):
+        title = section["title"]
+
+        if index in chosen:
+            if is_balance(section):
+                block = balance_block(section)
+
+                if block is None:
+                    collapsed.append("Balance Changes")
+                    continue
+            else:
+                emoji = emoji_for(title)
+                prefix = f"{emoji} " if emoji else ""
+                block = (
+                    f"{prefix}**{pretty_subtitle(title)}**\n"
+                    f"{friendly_paragraph(section)}"
+                )
+
+            blocks.append(block)
+            shown += 1
+            continue
+
+        if title and not is_balance(section):
+            collapsed.append(collapsed_name(title))
+
+    if collapsed:
+        names = ", ".join(dict.fromkeys(collapsed))
+        blocks.append(
+            f"🛠️ **Also in this update:** {names}. "
+            "Details in the full notes."
+        )
+
+    return blocks, shown
 
 
 def recap_section(section):
@@ -521,10 +853,10 @@ def recap_section(section):
 
         if group["label"]:
             body = "; ".join(group["lis"])
-            lines.append(limit(f"**{group['label']}** — {body}", MAX_RECAP_LINE))
+            lines.append(limit(f"**{group['label']}** — {body}", 260))
         else:
             for item in group["lis"]:
-                lines.append(limit(f"• {item}", MAX_RECAP_LINE))
+                lines.append(limit(f"• {item}", 260))
 
     if not lines:
         paragraphs = [
@@ -540,69 +872,17 @@ def recap_section(section):
         elif subs:
             lines.append(subs[0])
 
-    extra = len(lines) - MAX_LINES_PER_SECTION
+    extra = len(lines) - 6
 
     if extra > 0:
-        lines = lines[:MAX_LINES_PER_SECTION]
+        lines = lines[:6]
         lines.append(f"…and {extra} more in the full notes")
 
     return lines
 
 
-def build_compact_blocks(sections, article):
-    """Friendly short recap. Returns (blocks, number of friendly sections)."""
-    sections = list(sections)
-    blocks = []
-    collapsed = []
-    friendly_count = 0
-
-    if sections and sections[0]["title"] is None:
-        intro = sections.pop(0)
-        paragraphs = [
-            text for kind, text in intro["items"] if kind == "p"
-        ]
-
-        if paragraphs:
-            blocks.append(f"*{first_sentence(paragraphs[0])}*")
-
-        if intro["image"] and not article["image"]:
-            article["image"] = intro["image"]
-
-    for section in sections:
-        title = section["title"]
-        head = section_head(title) if title else ""
-
-        if title and head.startswith(COLLAPSED_HEADS):
-            collapsed.append(collapsed_name(title))
-            continue
-
-        paragraph = friendly_paragraph(section)
-
-        if not paragraph:
-            if title:
-                collapsed.append(collapsed_name(title))
-            continue
-
-        if title:
-            title_line = f"{emoji_for(title)} **{pretty_subtitle(title)}**"
-        else:
-            title_line = "📌 **More**"
-
-        blocks.append(title_line + "\n" + paragraph)
-        friendly_count += 1
-
-    if collapsed:
-        names = ", ".join(dict.fromkeys(collapsed))
-        blocks.append(
-            f"🛠️ **Also in this update:** {names}. "
-            "Details in the full notes."
-        )
-
-    return blocks, friendly_count
-
-
 def build_detailed_blocks(sections, article):
-    """Original bullet-style recap, used when there is nothing friendly."""
+    """Bullet-style recap, used when nothing matches the compact format."""
     sections = list(sections)
     blocks = []
 
@@ -613,7 +893,7 @@ def build_detailed_blocks(sections, article):
         ]
 
         if paragraphs:
-            blocks.append(f"*{first_sentence(paragraphs[0])}*")
+            blocks.append(f"*{unbold(first_sentence(paragraphs[0]))}*")
 
         if intro["image"] and not article["image"]:
             article["image"] = intro["image"]
@@ -625,12 +905,11 @@ def build_detailed_blocks(sections, article):
             continue
 
         if section["title"]:
-            title_line = (
-                f"{emoji_for(section['title'])} "
-                f"**{pretty_subtitle(section['title'])}**"
-            )
+            emoji = emoji_for(section["title"])
+            prefix = f"{emoji} " if emoji else ""
+            title_line = f"{prefix}**{pretty_subtitle(section['title'])}**"
         else:
-            title_line = "📌 **More**"
+            title_line = "**More**"
 
         blocks.append(title_line + "\n" + "\n".join(lines))
 
@@ -638,11 +917,9 @@ def build_detailed_blocks(sections, article):
 
 
 def build_recap_embed(patch, article):
-    blocks, friendly_count = build_compact_blocks(
-        article["sections"], article
-    )
+    blocks, shown = build_compact_blocks(article["sections"], article)
 
-    if not friendly_count:
+    if not shown:
         blocks = build_detailed_blocks(article["sections"], article)
 
     description = "\n\n".join(blocks)
