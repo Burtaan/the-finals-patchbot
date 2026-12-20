@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import string
 import time
 from pathlib import Path
 from urllib.parse import urljoin
@@ -398,6 +399,8 @@ def get_article(url):
 
 MAX_LINES_PER_SECTION = 6
 MAX_RECAP_LINE = 260
+FRIENDLY_PARAGRAPH_LIMIT = 420
+COLLAPSED_HEADS = ("GAME UPDATE", "KNOWN ISSUES")
 
 
 def first_sentence(text, size=220):
@@ -436,6 +439,61 @@ def pretty_subtitle(title):
 
     head, tail = [part.strip() for part in title.split("|", 1)]
     return f"{head.title()} · {tail.title()}"
+
+
+def trim_to_sentences(text, size=FRIENDLY_PARAGRAPH_LIMIT):
+    """Cut text at the last whole sentence that fits, never mid-word."""
+    text = text.strip()
+
+    if len(text) <= size:
+        return text
+
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    kept = []
+    total = 0
+
+    for sentence in sentences:
+        extra = len(sentence) + (1 if kept else 0)
+
+        if total + extra > size:
+            break
+
+        kept.append(sentence)
+        total += extra
+
+    if kept:
+        result = " ".join(kept)
+    else:
+        result = text[:size - 1].rsplit(" ", 1)[0].rstrip(",;:") + "…"
+
+    if result.count("**") % 2:
+        result += "**"
+
+    return result
+
+
+def section_head(title):
+    return title.split("|")[0].strip().upper()
+
+
+def collapsed_name(title):
+    if "|" in title:
+        head, tail = [part.strip() for part in title.split("|", 1)]
+    else:
+        head, tail = title.strip(), ""
+
+    if head.upper().startswith("GAME UPDATE") and tail:
+        return string.capwords(tail)
+
+    return string.capwords(head)
+
+
+def friendly_paragraph(section):
+    for kind, text in section["items"]:
+        if kind == "p":
+            return trim_to_sentences(text)
+
+    return None
 
 
 def recap_section(section):
@@ -491,8 +549,61 @@ def recap_section(section):
     return lines
 
 
-def build_recap_embed(patch, article):
-    sections = article["sections"]
+def build_compact_blocks(sections, article):
+    """Friendly short recap. Returns (blocks, number of friendly sections)."""
+    sections = list(sections)
+    blocks = []
+    collapsed = []
+    friendly_count = 0
+
+    if sections and sections[0]["title"] is None:
+        intro = sections.pop(0)
+        paragraphs = [
+            text for kind, text in intro["items"] if kind == "p"
+        ]
+
+        if paragraphs:
+            blocks.append(f"*{first_sentence(paragraphs[0])}*")
+
+        if intro["image"] and not article["image"]:
+            article["image"] = intro["image"]
+
+    for section in sections:
+        title = section["title"]
+        head = section_head(title) if title else ""
+
+        if title and head.startswith(COLLAPSED_HEADS):
+            collapsed.append(collapsed_name(title))
+            continue
+
+        paragraph = friendly_paragraph(section)
+
+        if not paragraph:
+            if title:
+                collapsed.append(collapsed_name(title))
+            continue
+
+        if title:
+            title_line = f"{emoji_for(title)} **{pretty_subtitle(title)}**"
+        else:
+            title_line = "📌 **More**"
+
+        blocks.append(title_line + "\n" + paragraph)
+        friendly_count += 1
+
+    if collapsed:
+        names = ", ".join(dict.fromkeys(collapsed))
+        blocks.append(
+            f"🛠️ **Also in this update:** {names}. "
+            "Details in the full notes."
+        )
+
+    return blocks, friendly_count
+
+
+def build_detailed_blocks(sections, article):
+    """Original bullet-style recap, used when there is nothing friendly."""
+    sections = list(sections)
     blocks = []
 
     if sections and sections[0]["title"] is None:
@@ -523,10 +634,26 @@ def build_recap_embed(patch, article):
 
         blocks.append(title_line + "\n" + "\n".join(lines))
 
+    return blocks
+
+
+def build_recap_embed(patch, article):
+    blocks, friendly_count = build_compact_blocks(
+        article["sections"], article
+    )
+
+    if not friendly_count:
+        blocks = build_detailed_blocks(article["sections"], article)
+
     description = "\n\n".join(blocks)
 
     if len(description) > MAX_DESCRIPTION:
-        description = description[:MAX_DESCRIPTION - 3].rstrip() + "..."
+        cut = description[:MAX_DESCRIPTION]
+
+        if "\n\n" in cut:
+            cut = cut.rsplit("\n\n", 1)[0]
+
+        description = cut.rstrip()
 
     if not description:
         raise RuntimeError(f"Could not build a recap for {patch['title']}.")
@@ -623,6 +750,25 @@ def main():
 
     if not patches:
         print("No patch notes found.")
+        return
+
+    # No history yet (state.json missing or empty): announce only the
+    # newest update once, then remember everything currently listed so
+    # older updates are never posted.
+    if not seen:
+        latest = patches[0]
+
+        print(
+            "First run: announcing only the latest update: "
+            f"{latest['title']}"
+        )
+
+        send_to_fluxer(latest)
+
+        state["seen"] = sorted({patch["url"] for patch in patches})
+        save_state(state)
+
+        print("First run completed.")
         return
 
     new_patches = [
